@@ -1,0 +1,91 @@
+import hashlib
+from pathlib import Path
+from typing import Iterable
+
+from src.clusterer import cluster_faces
+from src.config import DB_PATH, DBSCAN_EPS, DBSCAN_MIN_SAMPLES, UPLOADS_DIR
+from src.db import image_exists_by_hash, init_db, insert_face, insert_image
+from src.detector import extract_faces
+
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def compute_sha256(file_path: Path, chunk_size: int = 65536) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(chunk_size), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ingest_images(
+    image_paths: Iterable[Path],
+    db_path: Path = DB_PATH,
+    run_clustering: bool = True,
+    eps: float = DBSCAN_EPS,
+    min_samples: int = DBSCAN_MIN_SAMPLES,
+) -> dict:
+    """Ingest a batch of image paths into the DB, skipping duplicates by sha256."""
+    init_db(db_path)
+
+    ingested_images = 0
+    skipped_duplicates = 0
+    faces_detected = 0
+
+    for path in image_paths:
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
+
+        file_hash = compute_sha256(path)
+        if image_exists_by_hash(file_hash, db_path=db_path):
+            skipped_duplicates += 1
+            continue
+
+        width, height, faces = extract_faces(path)
+        image_id = insert_image(
+            file_path=str(path),
+            sha256=file_hash,
+            width=width,
+            height=height,
+            db_path=db_path,
+        )
+        ingested_images += 1
+
+        for face in faces:
+            insert_face(
+                image_id=image_id,
+                bbox=face.bbox,
+                det_score=face.det_score,
+                embedding=face.embedding,
+                crop_path=face.crop_path,
+                db_path=db_path,
+            )
+            faces_detected += 1
+
+    cluster_stats = None
+    if run_clustering and (ingested_images > 0 or faces_detected > 0):
+        cluster_stats = cluster_faces(
+            eps=eps, min_samples=min_samples, db_path=db_path
+        )
+
+    return {
+        "ingested_images": ingested_images,
+        "skipped_duplicates": skipped_duplicates,
+        "faces_detected": faces_detected,
+        "clustering": cluster_stats,
+    }
+
+
+def ingest_directory(
+    directory: Path = UPLOADS_DIR,
+    db_path: Path = DB_PATH,
+    eps: float = DBSCAN_EPS,
+    min_samples: int = DBSCAN_MIN_SAMPLES,
+) -> dict:
+    paths = sorted(p for p in directory.iterdir() if p.is_file())
+    return ingest_images(paths, db_path=db_path, eps=eps, min_samples=min_samples)
+
+
+if __name__ == "__main__":
+    summary = ingest_directory()
+    print("Pipeline summary:", summary)
