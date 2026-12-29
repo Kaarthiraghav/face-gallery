@@ -138,11 +138,20 @@ def fetch_all_embeddings(
     return face_ids, det_scores, embeddings
 
 
+def get_image_by_id(image_id: int, db_path: Path = DB_PATH) -> dict | None:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT image_id, file_path, width, height FROM images WHERE image_id = ?",
+            (image_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+
 def get_images_for_person(person_id: int, db_path: Path = DB_PATH) -> list[dict]:
     with db_session(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT DISTINCT i.image_id, i.file_path, i.width, i.height
+            SELECT DISTINCT i.image_id, i.file_path, i.sha256, i.width, i.height
             FROM images i
             JOIN faces f ON i.image_id = f.image_id
             WHERE f.person_id = ?

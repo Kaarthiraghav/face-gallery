@@ -1,21 +1,19 @@
 from pathlib import Path
-import shutil
-import uuid
+import subprocess
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from src.clusterer import cluster_faces
-from src.config import DBSCAN_EPS, THUMBNAILS_DIR, UPLOADS_DIR, UNKNOWN_PERSON_ID
-from src.db import db_session, get_images_for_person, init_db
-from src.pipeline import SUPPORTED_EXTENSIONS, ingest_images
+from src.config import DBSCAN_EPS, THUMBNAILS_DIR, UNKNOWN_PERSON_ID
+from src.db import db_session, get_image_by_id, get_images_for_person, init_db
+from src.pipeline import ingest_directory
 
 app = FastAPI(title="Face Gallery")
 
-# Serve uploaded images and cropped face avatars directly
-app.mount("/media/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
+# Serve cropped face avatars from data/thumbnails
 app.mount("/media/thumbnails", StaticFiles(directory=str(THUMBNAILS_DIR)), name="thumbnails")
 
 
@@ -33,10 +31,21 @@ class MergeRequest(BaseModel):
     target_person_id: int
 
 
+class ScanRequest(BaseModel):
+    folder_path: str
+    recursive: bool = True
+
+
 def _to_media_url(path_str: str | None, mount_prefix: str) -> str | None:
     if not path_str:
         return None
     return f"{mount_prefix}/{Path(path_str).name}"
+
+
+def _image_file_url(image_id: int, sha256: str | None = None) -> str:
+    if sha256:
+        return f"/api/images/{image_id}/file?v={sha256[:12]}"
+    return f"/api/images/{image_id}/file"
 
 
 @app.get("/api/persons")
@@ -91,7 +100,7 @@ def person_images(person_id: int):
     return [
         {
             "image_id": r["image_id"],
-            "url": _to_media_url(r["file_path"], "/media/uploads"),
+            "url": _image_file_url(r["image_id"], r.get("sha256")),
             "filename": Path(r["file_path"]).name,
             "width": r["width"],
             "height": r["height"],
@@ -104,18 +113,31 @@ def person_images(person_id: int):
 def all_images():
     with db_session() as conn:
         rows = conn.execute(
-            "SELECT image_id, file_path, width, height FROM images ORDER BY created_at DESC"
+            "SELECT image_id, file_path, sha256, width, height FROM images ORDER BY created_at DESC"
         ).fetchall()
     return [
         {
             "image_id": r["image_id"],
-            "url": _to_media_url(r["file_path"], "/media/uploads"),
+            "url": _image_file_url(r["image_id"], r["sha256"]),
             "filename": Path(r["file_path"]).name,
             "width": r["width"],
             "height": r["height"],
         }
         for r in rows
     ]
+
+
+@app.get("/api/images/{image_id}/file")
+def get_image_file(image_id: int):
+    row = get_image_by_id(image_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Image not found.")
+
+    file_path = Path(row["file_path"])
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Image file missing on disk.")
+
+    return FileResponse(path=file_path, headers={"Cache-Control": "no-cache"})
 
 
 @app.patch("/api/persons/{person_id}")
@@ -166,25 +188,77 @@ def recluster(eps: float = Query(default=DBSCAN_EPS, ge=0.1, le=0.9)):
     return {"eps": eps, "clustering": stats}
 
 
-@app.post("/api/upload")
-async def upload_photos(files: list[UploadFile] = File(...)):
-    saved_paths: list[Path] = []
-    for f in files:
-        suffix = Path(f.filename or "").suffix.lower()
-        if suffix not in SUPPORTED_EXTENSIONS:
-            continue
-        dest = UPLOADS_DIR / f"{uuid.uuid4().hex}{suffix}"
-        with dest.open("wb") as out:
-            shutil.copyfileobj(f.file, out)
-        saved_paths.append(dest)
+@app.get("/api/pick-folder")
+def pick_folder():
+    try:
+        proc = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                'POSIX path of (choose folder with prompt "Select a photo folder to scan")',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=501,
+            detail="Native folder picker (osascript) is only available on macOS.",
+        )
 
-    summary = ingest_images(saved_paths, run_clustering=True)
-    return summary
+    if proc.returncode != 0:
+        return {"folder_path": None, "cancelled": True}
+
+    folder_path = proc.stdout.strip()
+    if not folder_path:
+        return {"folder_path": None, "cancelled": True}
+    if len(folder_path) > 1:
+        folder_path = folder_path.rstrip("/")
+
+    return {"folder_path": folder_path, "cancelled": False}
+
+
+@app.post("/api/scan")
+def scan_folder(body: ScanRequest):
+    raw_path = body.folder_path.strip()
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="folder_path cannot be empty.")
+
+    folder = Path(raw_path).expanduser().resolve()
+    if not folder.exists():
+        raise HTTPException(
+            status_code=400, detail=f"Folder does not exist: {raw_path}"
+        )
+    if not folder.is_dir():
+        raise HTTPException(
+            status_code=400, detail=f"Path is not a directory: {raw_path}"
+        )
+
+    summary = ingest_directory(folder, recursive=body.recursive)
+    clustering = summary.get("clustering")
+    if clustering is not None:
+        persons_found = clustering["num_persons"]
+    else:
+        with db_session() as conn:
+            persons_found = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM persons WHERE person_id != ?",
+                    (UNKNOWN_PERSON_ID,),
+                ).fetchone()[0]
+            )
+
+    return {
+        **summary,
+        "folder_path": str(folder),
+        "recursive": body.recursive,
+        "persons_found": persons_found,
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return """<!DOCTYPE html>
+    html_template = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -200,23 +274,42 @@ def index():
     </div>
 
     <div class="flex flex-wrap items-center gap-3">
+      <div class="flex flex-wrap items-center gap-2 bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-1.5 text-xs">
+        <button id="pickFolderBtn" onclick="pickAndScanFolder()"
+                class="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1 rounded font-medium text-white">
+          Upload Folder
+        </button>
+        <input id="folderPathInput" type="text"
+               placeholder="/Volumes/Black Hole/my-shoot"
+               onkeydown="if (event.key === 'Enter') scanFolder()"
+               class="w-60 sm:w-72 bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500" />
+        <label class="flex items-center gap-1.5 text-zinc-300 select-none cursor-pointer">
+          <input id="recursiveCheckbox" type="checkbox" checked class="accent-indigo-500 rounded" />
+          <span>Scan Subfolders</span>
+        </label>
+        <button id="scanBtn" onclick="scanFolder()"
+                class="bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1 rounded font-medium">
+          Scan Folder
+        </button>
+      </div>
+
       <div class="flex items-center gap-2 bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-1.5 text-xs">
         <label for="epsInput" class="text-zinc-400">eps:</label>
-        <input id="epsInput" type="number" step="0.02" min="0.1" max="0.9" value="0.45"
+        <input id="epsInput" type="number" step="0.01" min="0.1" max="0.9" value="__DEFAULT_EPS__"
                class="w-16 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-zinc-100" />
         <button onclick="recluster()" class="bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 rounded font-medium">
           Re-cluster
         </button>
       </div>
-
-      <label class="cursor-pointer bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 px-3 py-1.5 rounded-lg text-xs font-medium">
-        Upload Photos
-        <input id="fileInput" type="file" multiple accept="image/*" class="hidden" onchange="uploadFiles(this.files)" />
-      </label>
     </div>
   </header>
 
   <main class="max-w-7xl mx-auto px-6 py-6 space-y-8">
+    <div id="scanStatus" class="hidden rounded-lg border px-4 py-2.5 text-xs flex items-center justify-between gap-4">
+      <span id="scanStatusText"></span>
+      <button onclick="hideScanStatus()" class="text-zinc-400 hover:text-zinc-200">✕</button>
+    </div>
+
     <section>
       <div class="flex items-center justify-between mb-3">
         <h2 class="text-sm font-medium text-zinc-300 uppercase tracking-wider">People</h2>
@@ -241,6 +334,24 @@ def index():
     let personsCache = [];
     let activePersonId = null;
 
+    function showScanStatus(message, variant = 'info') {
+      const box = document.getElementById('scanStatus');
+      const text = document.getElementById('scanStatusText');
+      box.className = 'rounded-lg border px-4 py-2.5 text-xs flex items-center justify-between gap-4 ';
+      if (variant === 'error') {
+        box.className += 'bg-rose-950/60 border-rose-800 text-rose-200';
+      } else if (variant === 'success') {
+        box.className += 'bg-emerald-950/50 border-emerald-800 text-emerald-200';
+      } else {
+        box.className += 'bg-zinc-900 border-zinc-700 text-zinc-200';
+      }
+      text.textContent = message;
+    }
+
+    function hideScanStatus() {
+      document.getElementById('scanStatus').classList.add('hidden');
+    }
+
     async function loadPersons() {
       const res = await fetch('/api/persons');
       personsCache = await res.json();
@@ -254,11 +365,22 @@ def index():
           isActive ? 'border-indigo-500 bg-zinc-900' : 'border-transparent hover:bg-zinc-900'
         }`;
         card.onclick = () => selectPerson(p.person_id, p.name);
-        card.innerHTML = `
-          <img src="${p.cover_url || ''}" class="w-20 h-20 rounded-full object-cover bg-zinc-800 border border-zinc-700" />
-          <span class="text-xs font-medium max-w-[88px] truncate">${p.name}</span>
-          <span class="text-[11px] text-zinc-400">${p.image_count} photo${p.image_count === 1 ? '' : 's'}</span>
-        `;
+
+        const img = document.createElement('img');
+        img.src = p.cover_url || '';
+        img.className = 'w-20 h-20 rounded-full object-cover bg-zinc-800 border border-zinc-700';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'text-xs font-medium max-w-[88px] truncate';
+        nameSpan.textContent = p.name;
+
+        const countSpan = document.createElement('span');
+        countSpan.className = 'text-[11px] text-zinc-400';
+        countSpan.textContent = `${p.image_count} photo${p.image_count === 1 ? '' : 's'}`;
+
+        card.appendChild(img);
+        card.appendChild(nameSpan);
+        card.appendChild(countSpan);
         bar.appendChild(card);
       });
     }
@@ -270,8 +392,16 @@ def index():
         const a = document.createElement('a');
         a.href = img.url;
         a.target = '_blank';
+        a.title = img.filename;
         a.className = 'block aspect-[4/5] rounded-lg overflow-hidden bg-zinc-900 border border-zinc-800 hover:border-zinc-600 transition';
-        a.innerHTML = `<img src="${img.url}" loading="lazy" class="w-full h-full object-cover" />`;
+
+        const el = document.createElement('img');
+        el.src = img.url;
+        el.alt = img.filename;
+        el.loading = 'lazy';
+        el.className = 'w-full h-full object-cover';
+
+        a.appendChild(el);
         grid.appendChild(a);
       });
     }
@@ -333,14 +463,83 @@ def index():
       await showAll();
     }
 
-    async function uploadFiles(files) {
-      if (!files.length) return;
-      const form = new FormData();
-      for (const f of files) form.append('files', f);
-      document.getElementById('galleryTitle').textContent = 'Processing uploads...';
-      await fetch('/api/upload', { method: 'POST', body: form });
-      document.getElementById('fileInput').value = '';
-      await showAll();
+    function setFolderControlsBusy(busy, pickLabel = 'Upload Folder', scanLabel = 'Scan Folder') {
+      const pickBtn = document.getElementById('pickFolderBtn');
+      const scanBtn = document.getElementById('scanBtn');
+      const input = document.getElementById('folderPathInput');
+      pickBtn.disabled = busy;
+      scanBtn.disabled = busy;
+      input.disabled = busy;
+      pickBtn.textContent = pickLabel;
+      scanBtn.textContent = scanLabel;
+    }
+
+    async function pickAndScanFolder() {
+      setFolderControlsBusy(true, 'Waiting…', 'Scan Folder');
+      showScanStatus('Waiting for folder selection…', 'info');
+
+      let pickedPath = null;
+      try {
+        const res = await fetch('/api/pick-folder');
+        const data = await res.json();
+        if (!res.ok) {
+          showScanStatus(data.detail || 'Failed to open folder picker.', 'error');
+          setFolderControlsBusy(false);
+          return;
+        }
+        if (data.cancelled || !data.folder_path) {
+          showScanStatus('Folder selection cancelled.', 'info');
+          setFolderControlsBusy(false);
+          return;
+        }
+        pickedPath = data.folder_path;
+        document.getElementById('folderPathInput').value = pickedPath;
+      } catch (err) {
+        showScanStatus(`Failed to open folder picker: ${err.message}`, 'error');
+        setFolderControlsBusy(false);
+        return;
+      }
+
+      await scanFolder();
+    }
+
+    async function scanFolder() {
+      const input = document.getElementById('folderPathInput');
+      const recursive = document.getElementById('recursiveCheckbox').checked;
+      const folderPath = input.value.trim();
+
+      if (!folderPath) {
+        showScanStatus('Please select or enter a local folder path to scan.', 'error');
+        input.focus();
+        return;
+      }
+
+      setFolderControlsBusy(true, 'Upload Folder', 'Scanning…');
+      showScanStatus(`Scanning folder: ${folderPath}${recursive ? ' (including subfolders)' : ''}…`, 'info');
+
+      try {
+        const res = await fetch('/api/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_path: folderPath, recursive })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showScanStatus(data.detail || 'Scan failed.', 'error');
+          return;
+        }
+
+        const personsFound = data.persons_found ?? (data.clustering ? data.clustering.num_persons : 0);
+        showScanStatus(
+          `Scan complete — Ingested: ${data.ingested_images}, Skipped duplicates: ${data.skipped_duplicates}, Faces detected: ${data.faces_detected}, Persons found: ${personsFound}`,
+          'success'
+        );
+        await showAll();
+      } catch (err) {
+        showScanStatus(`Scan failed: ${err.message}`, 'error');
+      } finally {
+        setFolderControlsBusy(false);
+      }
     }
 
     showAll();
@@ -348,3 +547,4 @@ def index():
 </body>
 </html>
 """
+    return html_template.replace("__DEFAULT_EPS__", f"{DBSCAN_EPS:.2f}")

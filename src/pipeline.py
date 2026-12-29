@@ -1,9 +1,10 @@
 import hashlib
+import sys
 from pathlib import Path
 from typing import Iterable
 
 from src.clusterer import cluster_faces
-from src.config import DB_PATH, DBSCAN_EPS, DBSCAN_MIN_SAMPLES, UPLOADS_DIR
+from src.config import DB_PATH, DBSCAN_EPS, DBSCAN_MIN_SAMPLES
 from src.db import image_exists_by_hash, init_db, insert_face, insert_image
 from src.detector import extract_faces
 
@@ -32,8 +33,13 @@ def ingest_images(
     skipped_duplicates = 0
     faces_detected = 0
 
-    for path in image_paths:
-        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+    for raw_path in image_paths:
+        path = Path(raw_path).expanduser().resolve()
+        if (
+            not path.is_file()
+            or path.name.startswith("._")
+            or path.suffix.lower() not in SUPPORTED_EXTENSIONS
+        ):
             continue
 
         file_hash = compute_sha256(path)
@@ -77,15 +83,30 @@ def ingest_images(
 
 
 def ingest_directory(
-    directory: Path = UPLOADS_DIR,
+    directory: str | Path,
+    recursive: bool = True,
     db_path: Path = DB_PATH,
     eps: float = DBSCAN_EPS,
     min_samples: int = DBSCAN_MIN_SAMPLES,
 ) -> dict:
-    paths = sorted(p for p in directory.iterdir() if p.is_file())
+    root = Path(directory).expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"Directory does not exist or is not a folder: {directory}")
+
+    candidates = root.rglob("*") if recursive else root.iterdir()
+    paths = sorted(
+        p
+        for p in candidates
+        if p.is_file()
+        and p.suffix.lower() in SUPPORTED_EXTENSIONS
+        and not any(part.startswith(".") for part in p.relative_to(root).parts)
+    )
     return ingest_images(paths, db_path=db_path, eps=eps, min_samples=min_samples)
 
 
 if __name__ == "__main__":
-    summary = ingest_directory()
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: uv run python -m src.pipeline <folder_path> [--no-recursive]")
+    recursive_flag = "--no-recursive" not in sys.argv[2:]
+    summary = ingest_directory(sys.argv[1], recursive=recursive_flag)
     print("Pipeline summary:", summary)
