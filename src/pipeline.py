@@ -5,7 +5,7 @@ from typing import Iterable
 
 from src.clusterer import cluster_faces
 from src.config import DB_PATH, DBSCAN_EPS, DBSCAN_MIN_SAMPLES
-from src.db import image_exists_by_hash, init_db, insert_face, insert_image
+from src.db import create_album, image_exists_by_hash, init_db, insert_face, insert_image
 from src.detector import extract_faces
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -21,6 +21,7 @@ def compute_sha256(file_path: Path, chunk_size: int = 65536) -> str:
 
 def ingest_images(
     image_paths: Iterable[Path],
+    album_id: int | None = None,
     db_path: Path = DB_PATH,
     run_clustering: bool = True,
     eps: float = DBSCAN_EPS,
@@ -53,6 +54,7 @@ def ingest_images(
             sha256=file_hash,
             width=width,
             height=height,
+            album_id=album_id,
             db_path=db_path,
         )
         ingested_images += 1
@@ -93,6 +95,10 @@ def ingest_directory(
     if not root.exists() or not root.is_dir():
         raise ValueError(f"Directory does not exist or is not a folder: {directory}")
 
+    init_db(db_path)
+    album_name = root.name or str(root)
+    album_id = create_album(name=album_name, folder_path=str(root), db_path=db_path)
+
     candidates = root.rglob("*") if recursive else root.iterdir()
     paths = sorted(
         p
@@ -101,7 +107,18 @@ def ingest_directory(
         and p.suffix.lower() in SUPPORTED_EXTENSIONS
         and not any(part.startswith(".") for part in p.relative_to(root).parts)
     )
-    return ingest_images(paths, db_path=db_path, eps=eps, min_samples=min_samples)
+    summary = ingest_images(
+        paths,
+        album_id=album_id,
+        db_path=db_path,
+        eps=eps,
+        min_samples=min_samples,
+    )
+    return {
+        **summary,
+        "album_id": album_id,
+        "album_name": album_name,
+    }
 
 
 if __name__ == "__main__":

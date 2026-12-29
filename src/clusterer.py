@@ -42,6 +42,8 @@ def cluster_faces(
     """
     face_ids, det_scores, embeddings = fetch_all_embeddings(db_path=db_path)
     if len(face_ids) == 0:
+        with db_session(db_path) as conn:
+            conn.execute("DELETE FROM persons WHERE person_id != ?", (UNKNOWN_PERSON_ID,))
         return {"total_faces": 0, "num_persons": 0, "unknown_faces": 0}
 
     # Run DBSCAN on normalized 512D embeddings

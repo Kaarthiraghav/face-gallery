@@ -1,3 +1,4 @@
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -9,7 +10,17 @@ from PIL import Image
 from src.api import ScanRequest, get_image_file, pick_folder, scan_folder
 from src.clusterer import cluster_faces
 from src.config import DATA_DIR
-from src.db import db_session, get_images_for_person, init_db, insert_face, insert_image
+from src.db import (
+    db_session,
+    delete_album,
+    get_images_for_person,
+    init_db,
+    insert_face,
+    insert_image,
+    list_albums,
+    rename_album,
+)
+from src.detector import DetectedFace
 from src.pipeline import ingest_directory
 
 
@@ -181,8 +192,115 @@ def test_pick_folder_handles_selection_and_cancel():
     print("PASS: pick_folder handles selection and cancel cleanly")
 
 
+def test_album_create_rename_and_cascade_delete():
+    rng = np.random.default_rng(123)
+    with (
+        tempfile.TemporaryDirectory() as tmp_db_dir,
+        tempfile.TemporaryDirectory() as tmp_thumbs_dir,
+        tempfile.TemporaryDirectory() as parent_tmp,
+    ):
+        db_path = Path(tmp_db_dir) / "albums.db"
+        thumbs_dir = Path(tmp_thumbs_dir)
+        shoot_dir = Path(parent_tmp) / "Beach Shoot 2026"
+        shoot_dir.mkdir()
+
+        img_a = shoot_dir / "a.jpg"
+        img_b = shoot_dir / "b.jpg"
+        Image.new("RGB", (64, 64), color=(10, 20, 30)).save(img_a)
+        Image.new("RGB", (64, 64), color=(40, 50, 60)).save(img_b)
+
+        thumb_a = thumbs_dir / "thumb_a.jpg"
+        thumb_b = thumbs_dir / "thumb_b.jpg"
+        thumb_a.write_bytes(b"fake-jpg-a")
+        thumb_b.write_bytes(b"fake-jpg-b")
+
+        base_emb = _unit(rng.normal(size=512))
+        fake_faces_by_name = {
+            "a.jpg": [DetectedFace((0, 0, 50, 50), 0.95, base_emb, str(thumb_a))],
+            "b.jpg": [DetectedFace((0, 0, 50, 50), 0.94, _unit(base_emb + rng.normal(scale=0.01, size=512)), str(thumb_b))],
+        }
+
+        def fake_extract(path):
+            return 64, 64, fake_faces_by_name[Path(path).name]
+
+        with patch("src.pipeline.extract_faces", side_effect=fake_extract):
+            summary = ingest_directory(shoot_dir, recursive=True, db_path=db_path)
+
+        album_id = summary["album_id"]
+        assert summary["album_name"] == "Beach Shoot 2026"
+        assert summary["ingested_images"] == 2
+        assert summary["faces_detected"] == 2
+
+        albums = list_albums(db_path=db_path)
+        assert len(albums) == 1
+        assert albums[0]["album_id"] == album_id
+        assert albums[0]["name"] == "Beach Shoot 2026"
+        assert albums[0]["folder_path"] == str(shoot_dir.resolve())
+        assert albums[0]["image_count"] == 2
+
+        # Rename album
+        assert rename_album(album_id, "Goa Trip", db_path=db_path) is True
+        albums_after_rename = list_albums(db_path=db_path)
+        assert albums_after_rename[0]["name"] == "Goa Trip"
+
+        # Delete album: must cascade to images & faces, unlink thumbnails, keep original photos
+        deleted, deleted_thumbs = delete_album(
+            album_id, db_path=db_path, thumbnails_dir=thumbs_dir
+        )
+        assert deleted is True
+        assert deleted_thumbs == 2
+        assert not thumb_a.exists() and not thumb_b.exists()
+
+        # Re-cluster after deletion clears stale persons
+        stats = cluster_faces(db_path=db_path)
+        assert stats == {"total_faces": 0, "num_persons": 0, "unknown_faces": 0}
+
+        with db_session(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM albums").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM images").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM faces").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM persons WHERE person_id >= 0").fetchone()[0] == 0
+
+        # Original files on disk must NEVER be deleted
+        assert img_a.is_file() and img_b.is_file(), "Original images on disk must remain intact!"
+
+        print("PASS: album create, rename, and safe cascade delete verified")
+
+
+def test_legacy_db_migrates_to_imported_album():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "legacy.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(
+            """
+            CREATE TABLE images (
+                image_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_path   TEXT NOT NULL,
+                sha256      TEXT NOT NULL UNIQUE,
+                width       INTEGER NOT NULL,
+                height      INTEGER NOT NULL,
+                created_at  TEXT DEFAULT CURRENT_TIMESTAMP
+            ) STRICT;
+            INSERT INTO images (file_path, sha256, width, height)
+            VALUES ('/tmp/old_shoot/img1.jpg', 'legacyhash1', 800, 600);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        init_db(db_path)
+        albums = list_albums(db_path=db_path)
+        assert len(albums) == 1
+        assert albums[0]["name"] == "Imported"
+        assert albums[0]["image_count"] == 1
+
+        print("PASS: legacy DB migrated cleanly into Imported album")
+
+
 if __name__ == "__main__":
     test_group_photo_appears_under_multiple_persons()
     test_duplicate_hash_rejected()
     test_recursive_ingest_directory_without_copying()
     test_pick_folder_handles_selection_and_cancel()
+    test_album_create_rename_and_cascade_delete()
+    test_legacy_db_migrates_to_imported_album()
